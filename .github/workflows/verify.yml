@@ -1,0 +1,79 @@
+name: Verify SeatHold
+
+on:
+  push:
+    branches: [main, dev, test]
+  pull_request:
+    branches: [main, dev, test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify React, PostgreSQL and Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx playwright install --with-deps chromium
+      - name: Generate temporary database credentials
+        run: printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+      - run: docker compose up --build -d --wait
+      - name: Run Go race checks and PostgreSQL and Redis integration tests
+        shell: bash
+        run: |
+          mkdir -p TestResults
+          docker compose --profile verify run --rm --no-deps --build verify 2>&1 | tee TestResults/go-tests.txt
+      - name: Run browser and accessibility tests
+        shell: bash
+        run: npm run test:e2e 2>&1 | tee TestResults/browser-tests.txt
+      - name: Export verified image
+        run: docker image save seathold:local | gzip -1 > seathold-runtime.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: seathold-runtime
+          path: seathold-runtime.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: test-reports
+          path: TestResults/
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: browser-diagnostics
+          path: test-results/browser/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Inspect services after failure
+        if: failure()
+        run: docker compose logs --tail 100
+      - name: Remove temporary services and data
+        if: always()
+        run: docker compose down --volumes
+
+  environment:
+    name: Record verified environment
+    if: github.event_name != 'pull_request' && contains(fromJSON('["main", "dev", "test"]'), github.ref_name)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ github.ref_name }}
+    steps:
+      - name: Record verified revision
+        env:
+          ENVIRONMENT_NAME: ${{ github.ref_name }}
+          REVISION: ${{ github.sha }}
+        run: printf '### %s\nVerified SeatHold revision `%s`.\n' "$ENVIRONMENT_NAME" "$REVISION" >> "$GITHUB_STEP_SUMMARY"
